@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.2.0"
+local VERSION = "0.2.2"
 local FOLDER = "Nixiy"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 640
@@ -41,6 +41,11 @@ local SHOVE_AIM = 0
 local SHOVE_COOLDOWN = 0.6
 local SHOVE_LIFE = 1.5
 local SHOVE_SYNC = 1
+
+-- A shove lunges. Seconds from our M1 going out to its hit being judged (the wind-up, read off the logs) and the
+-- farthest a lunge is counted as covering.
+local SHOVE_LAND = 0.185
+local SHOVE_LUNGE = 12
 
 -- Consecutive Block: the animation and the marker of a set of consecutive punches, how much the enemy must face us, how
 -- far past the zone it may go before block is let go of, the longest a block is held, and how far ahead the enemy and
@@ -69,6 +74,7 @@ local NEVER_M1_IDS = { "10480793962", "10480796021", "10479335397", "10491993682
 local UPPERCUT_CONFIRM = 0.05
 local BLOCK_AHEAD = 0.12
 local SWING_GAP = 0.15
+local LEARN_WINDOW = 0.6
 
 -- The background photo, embedded so the script needs no download.
 local IMAGES = {
@@ -112,6 +118,8 @@ local DEFAULTS = {
 	autoBlock = false,
 	keyAutoBlock = "None",
 	autoM1 = true,
+	dashPredict = true,
+	predictRange = 28,
 	blockRange = 12,
 	blockHold = 250,
 	learnedM1 = "",
@@ -132,6 +140,7 @@ local RANGES = {
 	farDelay = { 0, 300 },
 	blockRange = { 5, 20 },
 	blockHold = { 100, 500 },
+	predictRange = { 8, 40 },
 }
 
 local Settings = {}
@@ -609,10 +618,13 @@ function Enemies.setup(model, record)
 			Nixiy.guard("marker", Shove.onMarker, record, instance)
 		elseif instance.Name == "SideDash" then
 			Nixiy.guard("marker", SideDash.onMarker, record, instance)
+			Nixiy.guard("marker", AutoBlock.predict, record, "marker", 0)
 		elseif instance.Name == CONSEC_MARKER then
 			Nixiy.guard("marker", Consec.see, record, nil, instance, "marker")
 		elseif instance.Name == M1_MARKER then
 			Nixiy.guard("marker", AutoBlock.onMarker, record, instance)
+		elseif AutoBlock.predictMarker(instance.Name) then
+			Nixiy.guard("marker", AutoBlock.predict, record, "marker", 0)
 		end
 	end))
 
@@ -725,7 +737,21 @@ end
 ---@return boolean
 local function shoveReady(record, myPos)
 	local toMe = (myPos - record.root.Position) * Vector3.new(1, 0, 1)
-	if toMe.Magnitude > Settings.shoveRange then
+	local reach = toMe.Magnitude
+
+	-- Not inside the zone yet: a shove lunges at us, so it counts if it will be inside by the time our M1 is judged,
+	-- which is the wind-up and the ping away. Waiting until it is inside is what made the answer late.
+	if reach > Settings.shoveRange then
+		local ok, ms = pcall(function()
+			return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+		end)
+		local ahead = SHOVE_LAND + (ok and type(ms) == "number" and math.clamp(ms, 0, 400) / 1000 or 0)
+		local velocity = record.root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
+		local travel = math.clamp(velocity:Dot(toMe.Unit) * ahead, 0, SHOVE_LUNGE)
+		reach = toMe.Magnitude - travel
+	end
+
+	if reach > Settings.shoveRange then
 		return false
 	end
 
@@ -882,7 +908,7 @@ function Shove.step(now, myPos)
 	-- or not, whether its marker came before we listened or after, and whichever of the two shows first.
 	Enemies.sync(now)
 	for _, record in pairs(Enemies.byModel) do
-		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude <= Settings.shoveRange + 6 then
+		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude <= Settings.shoveRange + SHOVE_LUNGE then
 			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
 				Shove.onTrack(record, track)
 			end
@@ -1446,8 +1472,13 @@ function AutoBlock.onMarker(record, marker)
 
 	AutoBlock.react(record, "marker", 0)
 
-	-- Learn the swing: an action animation that only just started, that is not a loop, a dash or a move.
+	-- Learn the swing: an action animation that only just started, that is not a loop, a dash or a move. When none
+	-- qualifies, the log says why for each animation playing, so the filter can be set from what the game does.
 	if carriesMove(record.model) then
+		if Settings.timingLog then
+			Log.add(string.format("%s  autoblock/not learned: a move marker is on the enemy", os.date("%H:%M:%S")))
+		end
+
 		return
 	end
 
@@ -1456,24 +1487,40 @@ function AutoBlock.onMarker(record, marker)
 		return
 	end
 
+	local known, learnedNow, notes = false, false, {}
 	for _, track in ipairs(tracks) do
 		local id = trackId(track)
-		if
-			id
-			and track.IsPlaying
-			and not track.Looped
-			and track.TimePosition < 0.25
-			and track.Priority.Value >= Enum.AnimationPriority.Action.Value
-			and not AutoBlock.learned[id]
-			and not listed(NEVER_M1_IDS, id)
-			and not listed(UPPERCUT_IDS, id)
-		then
-			AutoBlock.learned[id] = true
-			AutoBlock.saveLearned()
-			if Settings.timingLog then
-				Log.add(string.format("%s  autoblock/learned M1 animation %s", os.date("%H:%M:%S"), id))
+		if id then
+			local reason
+			if AutoBlock.learned[id] then
+				known = true
+			elseif not track.IsPlaying then
+				reason = "not playing"
+			elseif track.Looped then
+				reason = "looped"
+			elseif track.TimePosition >= LEARN_WINDOW then
+				reason = string.format("started %.0fms ago", track.TimePosition * 1000)
+			elseif track.Priority.Value < Enum.AnimationPriority.Action.Value then
+				reason = "priority " .. track.Priority.Name
+			elseif listed(NEVER_M1_IDS, id) or listed(UPPERCUT_IDS, id) then
+				reason = "a dash, shove, block or uppercut"
+			else
+				AutoBlock.learned[id] = true
+				AutoBlock.saveLearned()
+				learnedNow = true
+				if Settings.timingLog then
+					Log.add(string.format("%s  autoblock/learned M1 animation %s", os.date("%H:%M:%S"), id))
+				end
+			end
+
+			if reason and #notes < 6 then
+				table.insert(notes, id .. " (" .. reason .. ")")
 			end
 		end
+	end
+
+	if Settings.timingLog and not known and not learnedNow then
+		Log.add(string.format("%s  autoblock/no M1 animation found: %s", os.date("%H:%M:%S"), #notes > 0 and table.concat(notes, ", ") or "nothing playing"))
 	end
 end
 
@@ -1896,6 +1943,127 @@ function SideDash.reset()
 		record.sideAt = nil
 		record.sideTrace = nil
 	end
+end
+
+-- Dash predict. A dash is an enemy crossing the gap to swing, so block goes up the moment it starts, before the swing
+-- exists to be seen. A dash shows as its animation (front, or either side) or as the marker the game puts on the
+-- character (InDash, dodgevelocity, SideDash), whichever is seen first; the marker also fires from the event, so
+-- nothing waits for a frame. It counts when the enemy is inside the Predict range and is closing on us or already in
+-- block range, so a back dash is never answered. Block is held until the dasher will have arrived plus the Hold time,
+-- once per dash, and nothing is M1ed off it.
+local PREDICT_IDS = { [10479335397] = true, [10480793962] = true, [10480796021] = true }
+local PREDICT_MARKERS = { InDash = true, dodgevelocity = true, SideDash = true }
+local PREDICT_LIFE = 0.6
+local PREDICT_COOLDOWN = 0.6
+local PREDICT_LEAD = 0.05
+local PREDICT_AWAY = 8
+local PREDICT_TRAVEL = 0.4
+
+---Half the ping in seconds, or 0 when it cannot be read.
+---@return number
+local function halfPing()
+	local ok, ping = pcall(function()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	return ok and type(ping) == "number" and math.clamp(ping / 2000, 0, 0.3) or 0
+end
+
+---A dash was seen on an enemy. Block goes up when it is coming at us.
+---@param record table
+---@param via string
+---@param age number How long the dash has been going.
+---@return boolean seen False when the dash was not judged yet and is worth looking at again.
+function AutoBlock.predict(record, via, age)
+	local now = os.clock()
+	if not Settings.autoBlock or not Settings.dashPredict or not record.ready or not record.alive then
+		return true
+	end
+
+	if (record.predictAt and now - record.predictAt < PREDICT_COOLDOWN) or age > PREDICT_LIFE then
+		return true
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return true
+	end
+
+	local root = record.root
+	local offset = (myPos - root.Position) * SIDE_FLAT
+	local distance = offset.Magnitude
+	if distance > Settings.predictRange then
+		return false
+	end
+
+	local closing = distance > 0.1 and (root.AssemblyLinearVelocity * SIDE_FLAT):Dot(offset.Unit) or 0
+	local lead = halfPing() + PREDICT_LEAD
+	local inRange = distance <= Settings.blockRange and closing > -PREDICT_AWAY
+	local coming = closing > 0 and distance - closing * lead <= Settings.predictRange
+	if not (inRange or coming) or not answerable(record) then
+		return false
+	end
+
+	record.predictAt = now
+	local travel = closing > 5 and math.clamp((distance - Settings.blockRange) / closing, 0, PREDICT_TRAVEL) or 0
+	AutoBlock.hold(travel + Settings.blockHold / 1000, nil)
+	if Settings.timingLog then
+		Log.add(string.format(
+			"%s  autoblock/dash predict %s d%.1f | closing %.0f | dash +%.0fms | block %.0fms",
+			os.date("%H:%M:%S"),
+			via,
+			distance,
+			closing,
+			age * 1000,
+			(travel * 1000) + Settings.blockHold
+		))
+	end
+
+	return true
+end
+
+---One frame of dash predict: a dash that the events missed is found from the animations and the markers.
+---@param now number
+---@param myPos Vector3?
+function AutoBlock.predictStep(now, myPos)
+	if not Settings.autoBlock or not Settings.dashPredict or not myPos then
+		return
+	end
+
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent and not (record.predictAt and now - record.predictAt < PREDICT_COOLDOWN) then
+			if (record.root.Position - myPos).Magnitude <= Settings.predictRange + 10 then
+				record.predictSeen = record.predictSeen or setmetatable({}, { __mode = "k" })
+				local found = false
+				for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
+					local id = sideAnimationId(track)
+					if id and PREDICT_IDS[id] and track.IsPlaying then
+						found = true
+						AutoBlock.predict(record, "animation", track.TimePosition)
+						break
+					end
+				end
+
+				if not found then
+					for name in pairs(PREDICT_MARKERS) do
+						local marker = record.model:FindFirstChild(name, true)
+						if marker then
+							record.predictSeen[marker] = record.predictSeen[marker] or now
+							AutoBlock.predict(record, "marker", now - record.predictSeen[marker])
+							break
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+---Whether a name is a dash marker.
+---@param name string
+---@return boolean
+function AutoBlock.predictMarker(name)
+	return PREDICT_MARKERS[name] == true
 end
 
 -- The zone: a disc on the ground around us, as wide as the Zone range, so the range can be seen.
@@ -2672,6 +2840,8 @@ function Gui.build()
 	Gui.toggle(block, "M1 after block", "autoM1")
 	Gui.slider(block, "Block range", "blockRange", 1, studs)
 	Gui.slider(block, "Hold", "blockHold", 10, milliseconds)
+	Gui.toggle(block, "Dash predict", "dashPredict")
+	Gui.slider(block, "Predict range", "predictRange", 1, studs)
 	Gui.buttons(block, {
 		{ "Forget learned M1s", function()
 			AutoBlock.forget()
@@ -2955,6 +3125,7 @@ local function initialize()
 		Nixiy.guard("shove", Shove.step, os.clock(), getSelf())
 		Nixiy.guard("consec", Consec.step, os.clock(), getSelf())
 		Nixiy.guard("side dash", SideDash.step, os.clock(), getSelf())
+		Nixiy.guard("dash predict", AutoBlock.predictStep, os.clock(), getSelf())
 	end
 
 	connect(runService.PreSimulation, step)
