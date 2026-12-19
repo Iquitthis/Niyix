@@ -18,7 +18,7 @@ local coreGui = game:GetService("CoreGui")
 local localPlayer = playersService.LocalPlayer
 
 -- Constants.
-local VERSION = "0.2.2"
+local VERSION = "0.4.0"
 local FOLDER = "Nixiy"
 local CONFIG_PATH = FOLDER .. "/config.json"
 local WINDOW_WIDTH = 700
@@ -78,6 +78,48 @@ local MOVE_MARKERS = {
 }
 local NEVER_M1_IDS = { "10480793962", "10480796021", "10479335397", "10491993682", "10471336737", "10471478869" }
 local UPPERCUT_CONFIRM = 0.05
+
+-- Auto Block keeps watching a swing that began out of reach for this long, counts an enemy as in reach this many
+-- studs past the edge of the range (a swing lunges), and blocks an animation nothing has learned yet when it looks
+-- like an M1: an action animation that only just began, that is not a loop, and that is turned at us.
+local FLAT3 = Vector3.new(1, 0, 1)
+local SWING_WATCH = 0.45
+local REACH_MARGIN = 1.5
+local GUESS_AIM = -0.35
+local GUESS_LENGTH = 1.5
+local GUESS_AGE = 0.2
+
+-- BDC M1: a move, then a back dash out of it. The back dash is its animation, or a burst of speed away from us against
+-- the way the enemy faces when the animation was cut. It counts when it starts while the move is going or within
+-- BDC_WINDOW after it, and the other order counts too: a back dash first and the move right after it. The M1 goes out on
+-- the frame it is recognised once the enemy is inside Reach counting the ground the back dash covers before the click
+-- lands: a whole ping ahead (the animation is half a ping old, the click needs half a ping), at the speed back dashes
+-- were measured at, and no further than what is left of the dash. Each player's misses teach it to lead them further,
+-- and their hits to relax. One cancel is answered once, and an M1 the gap turned down is retried for BDC_LIFE.
+local BACK_ID = "10491993682"
+local BDC_WINDOW = 0.4
+local BDC_LIFE = 0.5
+local BDC_COOLDOWN = 0.6
+local BDC_LEAD = 0.05
+local BDC_AWAY = 20
+local BDC_BURST = 34
+local BDC_SLOW = 20
+local BDC_SLOW_WINDOW = 0.3
+local BDC_RETRY = 0.25
+local BDC_AIM = 0.2
+local BDC_MOVE = 0.5
+local BDC_NEAR = 45
+local BDC_SPEED = 60
+local BDC_DASH = 0.45
+local BDC_PEAK_WINDOW = 0.6
+local BDC_LEARN_AFTER = 0.55
+local BDC_BONUS_STEP = 0.015
+local BDC_BONUS_RELAX = 0.004
+local BDC_BONUS_MAX = 0.12
+local BLOCK_ID = "10471478869"
+
+-- The markers the game puts on a character that is dashing.
+local PREDICT_MARKERS = { InDash = true, dodgevelocity = true, SideDash = true }
 local BLOCK_AHEAD = 0.12
 local SWING_GAP = 0.15
 local LEARN_WINDOW = 0.6
@@ -121,6 +163,10 @@ local DEFAULTS = {
 	farMode = true,
 	farRange = 30,
 	farDelay = 0,
+	bdcM1 = false,
+	keyBdcM1 = "None",
+	bdcReach = 15,
+	bdcLearn = true,
 	autoBlock = false,
 	keyAutoBlock = "None",
 	autoM1 = true,
@@ -147,6 +193,7 @@ local RANGES = {
 	blockRange = { 5, 20 },
 	blockHold = { 100, 500 },
 	predictRange = { 8, 40 },
+	bdcReach = { 4, 30 },
 }
 
 local Settings = {}
@@ -433,7 +480,9 @@ end
 local Shove = { list = {}, traces = {} }
 local Consec = { list = {} }
 local SideDash = { pending = {}, traces = {} }
-local AutoBlock = { token = 0, holding = false, releaseAt = 0 }
+shared.NixiyBdc = shared.NixiyBdc or { speed = BDC_SPEED, players = {} }
+local BdcM1 = { pending = {}, memory = shared.NixiyBdc, pingDeviation = 0 }
+local AutoBlock = { token = 0, holding = false, releaseAt = 0, watching = setmetatable({}, { __mode = "k" }) }
 
 -- Enemies: every fighter in the Live folder except us.
 local Enemies = { byModel = {} }
@@ -588,6 +637,8 @@ function Enemies.listen(record, source)
 		Nixiy.guard("animation", Consec.onTrack, record, track)
 		Nixiy.guard("animation", SideDash.onTrack, record, track)
 		Nixiy.guard("animation", AutoBlock.onTrack, record, track)
+		Nixiy.guard("animation", AutoBlock.onDashTrack, record, track)
+		Nixiy.guard("animation", BdcM1.onTrack, record, track)
 	end)
 	table.insert(record.connections, record.listener)
 end
@@ -630,6 +681,7 @@ function Enemies.setup(model, record)
 
 	-- The marker comes after the animation, so it only catches a shove the animation did not announce.
 	table.insert(record.connections, model.DescendantAdded:Connect(function(instance)
+		Nixiy.guard("marker", BdcM1.onMarker, record, instance)
 		if instance.Name == "Shove" then
 			Nixiy.guard("marker", Shove.onMarker, record, instance)
 		elseif instance.Name == "SideDash" then
@@ -1421,36 +1473,114 @@ function AutoBlock.hold(seconds, target)
 	task.delay(seconds, AutoBlock.release, AutoBlock.token)
 end
 
----An M1 swing was seen. It is answered when the enemy is in reach now, or will be by the time the hit lands.
+---Our own velocity along the ground.
+---@return Vector3
+local function selfVelocity()
+	local character = localPlayer.Character
+	local root = character and character:FindFirstChild("HumanoidRootPart")
+	return root and root.AssemblyLinearVelocity * FLAT3 or Vector3.zero
+end
+
+---An enemy's velocity along the ground: the faster of what the game reports and what was measured from where it
+---was seen, because a fresh dash shows in the positions before it shows in the reported velocity.
+---@param record table
+---@return Vector3
+function AutoBlock.velocityOf(record)
+	local reported = record.root.AssemblyLinearVelocity * FLAT3
+	local measured = record.measured
+	if measured and measured.Magnitude > reported.Magnitude then
+		return measured
+	end
+
+	return reported
+end
+
+---Measure an enemy's velocity from where it is seen, smoothed. Called every frame.
+---@param record table
+---@param now number
+function AutoBlock.measure(record, now)
+	local position = record.root.Position * FLAT3
+	local last, lastAt = record.measuredPos, record.measuredAt
+	if last and now - lastAt >= 0.004 then
+		if now - lastAt <= 0.2 then
+			local raw = (position - last) / (now - lastAt)
+
+			-- A jump of position is a snap or a teleport, not speed.
+			if raw.Magnitude <= 160 then
+				record.measured = record.measured and record.measured:Lerp(raw, 0.7) or raw
+			end
+		end
+
+		record.measuredPos, record.measuredAt = position, now
+	elseif not last then
+		record.measuredPos, record.measuredAt = position, now
+	end
+end
+
+---The first time, within `horizon` seconds, an enemy is inside `radius` of us along a straight path, or nil. An
+---enemy already inside counts unless it is moving away faster than `awayLimit`.
+---@param offset Vector3 The enemy minus us, along the ground.
+---@param relative Vector3 Its velocity minus ours.
+---@param radius number
+---@param horizon number
+---@param awayLimit number
+---@return number?
+local function reachTime(offset, relative, radius, horizon, awayLimit)
+	local c = offset:Dot(offset) - radius * radius
+	if c <= 0 then
+		local away = offset.Magnitude > 0.1 and relative:Dot(offset.Unit) or 0
+		return away < awayLimit and 0 or nil
+	end
+
+	local a = relative:Dot(relative)
+	if a < 1e-4 then
+		return nil
+	end
+
+	local b = 2 * offset:Dot(relative)
+	local disc = b * b - 4 * a * c
+	if disc < 0 then
+		return nil
+	end
+
+	local t = (-b - math.sqrt(disc)) / (2 * a)
+	return t >= 0 and t <= horizon and t or nil
+end
+
+---How close an enemy is to us now or will be by the time a swing that has begun lands: the nearer of where it
+---stands and where its path takes it over the ping-adjusted lead.
+---@param record table
+---@param myPos Vector3
+---@return number
+function AutoBlock.reach(record, myPos)
+	local offset = (record.root.Position - myPos) * FLAT3
+	local relative = AutoBlock.velocityOf(record) - selfVelocity()
+	local lead = BLOCK_AHEAD + pingSeconds() * 0.5
+	local nearest = offset.Magnitude
+
+	local speed2 = relative:Dot(relative)
+	if speed2 > 1e-4 then
+		local t = math.clamp(-offset:Dot(relative) / speed2, 0, lead)
+		nearest = math.min(nearest, (offset + relative * t).Magnitude)
+	end
+
+	return nearest
+end
+
+---Put block up for a swing that is in reach and note it. A swing seen twice (the marker and the animation) is one.
 ---@param record table
 ---@param via string
----@param age number How long the swing has been going.
-function AutoBlock.react(record, via, age)
-	if not Settings.autoBlock or not record.ready or not record.alive then
-		return
-	end
-
+---@param age number
+---@param distance number
+---@param noFollowUp boolean? Do not M1 off this one: it was only guessed to be an M1.
+function AutoBlock.engage(record, via, age, distance, noFollowUp)
 	local now = os.clock()
-	if record.swungAt and now - record.swungAt < SWING_GAP then
-		return
-	end
-
-	local myPos = getSelf()
-	if not myPos then
-		return
-	end
-
-	local root = record.root
-	local velocity = root.AssemblyLinearVelocity
-	local ahead = root.Position + Vector3.new(velocity.X, 0, velocity.Z) * BLOCK_AHEAD
-	local distance = math.min((myPos - root.Position).Magnitude, (myPos - ahead).Magnitude)
-	if distance > Settings.blockRange or not answerable(record) then
-		return
-	end
-
+	local fresh = not (record.swungAt and now - record.swungAt < SWING_GAP)
 	record.swungAt = now
-	AutoBlock.hold(Settings.blockHold / 1000, Settings.autoM1 and record or nil)
-	if Settings.timingLog then
+	AutoBlock.watching[record] = nil
+	AutoBlock.hold(Settings.blockHold / 1000, Settings.autoM1 and not noFollowUp and record or nil)
+
+	if fresh and Settings.timingLog then
 		Log.add(string.format(
 			"%s  autoblock/%s  d%.1f | swing +%.0fms | block %.0fms",
 			os.date("%H:%M:%S"),
@@ -1462,7 +1592,100 @@ function AutoBlock.react(record, via, age)
 	end
 end
 
----An enemy played an animation: a swing it is known by, or an uppercut off an M1.
+---An M1 swing was seen. It is blocked when the enemy is in reach now or will be by the time the hit lands, and a swing
+---that began out of reach is watched while it can still land, so it is blocked the moment it comes in.
+---@param record table
+---@param via string
+---@param age number How long the swing has been going.
+---@param noFollowUp boolean? Do not M1 off this one.
+function AutoBlock.react(record, via, age, noFollowUp)
+	if not Settings.autoBlock or not record.ready or not record.alive then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos or not answerable(record) then
+		return
+	end
+
+	local distance = AutoBlock.reach(record, myPos)
+	if distance <= Settings.blockRange + REACH_MARGIN then
+		AutoBlock.engage(record, via, age, distance, noFollowUp)
+		return
+	end
+
+	local now = os.clock()
+	local watch = AutoBlock.watching[record]
+	if not watch or now > watch.expires then
+		AutoBlock.watching[record] = {
+			expires = now + SWING_WATCH - math.min(age, SWING_WATCH),
+			via = via,
+			started = now - age,
+			noFollowUp = noFollowUp,
+		}
+	end
+end
+
+---One frame of watching: a swing that began out of reach is blocked the moment its enemy comes in reach.
+---@param now number
+---@param myPos Vector3?
+function AutoBlock.watchStep(now, myPos)
+	if not myPos then
+		return
+	end
+
+	for record, watch in pairs(AutoBlock.watching) do
+		if now > watch.expires or not record.alive or not record.root.Parent or not Settings.autoBlock then
+			AutoBlock.watching[record] = nil
+		else
+			local distance = AutoBlock.reach(record, myPos)
+			if distance <= Settings.blockRange + REACH_MARGIN and answerable(record) then
+				AutoBlock.engage(record, watch.via .. " (came in)", now - watch.started, distance, watch.noFollowUp)
+			end
+		end
+	end
+end
+
+---Whether an animation nothing has learned looks like an M1 swing: an action animation that only just began, that
+---is not a loop, a dash, an uppercut or a move, and that is turned at us.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+---@return boolean
+local function looksLikeM1(record, track, id)
+	if not track.IsPlaying or track.Looped or track.TimePosition >= GUESS_AGE or track.Length > GUESS_LENGTH then
+		return false
+	end
+
+	if track.Priority.Value < Enum.AnimationPriority.Action.Value or listed(NEVER_M1_IDS, id) or listed(UPPERCUT_IDS, id) then
+		return false
+	end
+
+	if carriesMove(record.model) then
+		return false
+	end
+
+	for name in pairs(PREDICT_MARKERS) do
+		if record.model:FindFirstChild(name, true) then
+			return false
+		end
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return false
+	end
+
+	local toUs = (myPos - record.root.Position) * FLAT3
+	local look = record.root.CFrame.LookVector * FLAT3
+	if toUs.Magnitude < 0.1 or look.Magnitude < 0.1 then
+		return true
+	end
+
+	return look.Unit:Dot(toUs.Unit) >= GUESS_AIM
+end
+
+---An enemy played an animation: a swing it is known by, an uppercut off an M1, or one that looks like an M1.
 ---@param record table
 ---@param track AnimationTrack
 function AutoBlock.onTrack(record, track)
@@ -1488,6 +1711,9 @@ function AutoBlock.onTrack(record, track)
 				AutoBlock.react(record, "uppercut", UPPERCUT_CONFIRM)
 			end
 		end)
+	elseif looksLikeM1(record, track, id) then
+		-- Not learned yet, so block it anyway, and do not M1 off a guess.
+		AutoBlock.react(record, "swing guess", track.TimePosition, true)
 	end
 end
 
@@ -1557,6 +1783,7 @@ end
 function AutoBlock.reset()
 	AutoBlock.token += 1
 	AutoBlock.target = nil
+	table.clear(AutoBlock.watching)
 	if AutoBlock.holding then
 		AutoBlock.holding = false
 		if not userInputService:IsKeyDown(BLOCK_KEY) and not consecHolding() then
@@ -1981,25 +2208,24 @@ end
 -- block range, so a back dash is never answered. Block is held until the dasher will have arrived plus the Hold time,
 -- once per dash, and nothing is M1ed off it.
 local PREDICT_IDS = { [10479335397] = true, [10480793962] = true, [10480796021] = true }
-local PREDICT_MARKERS = { InDash = true, dodgevelocity = true, SideDash = true }
 local PREDICT_LIFE = 0.6
-local PREDICT_COOLDOWN = 0.6
 local PREDICT_LEAD = 0.05
 local PREDICT_AWAY = 8
-local PREDICT_TRAVEL = 0.4
 local PREDICT_SPEED = 90
+local PREDICT_SLOW = 30
+local PREDICT_HORIZON = 0.55
+local PREDICT_MARGIN = 3
+local PREDICT_LOG = 0.6
+local PREDICT_POLL = 0.05
 
 ---Half the ping in seconds, or 0 when it cannot be read.
 ---@return number
 local function halfPing()
-	local ok, ping = pcall(function()
-		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
-	end)
-
-	return ok and type(ping) == "number" and math.clamp(ping / 2000, 0, 0.3) or 0
+	return pingSeconds() * 0.5
 end
 
----A dash was seen on an enemy. Block goes up when it is coming at us.
+---A dash was seen on an enemy. Block goes up when its path takes it into reach within the next moment, and is kept
+---up and extended for as long as the dash lasts, so one that turns toward us half way is still caught.
 ---@param record table
 ---@param via string
 ---@param age number How long the dash has been going.
@@ -2010,7 +2236,14 @@ function AutoBlock.predict(record, via, age)
 		return true
 	end
 
-	if (record.predictAt and now - record.predictAt < PREDICT_COOLDOWN) or age > PREDICT_LIFE then
+	-- One dash has one start, however many times it is reported.
+	if via ~= "tracking" and (not record.dashStart or now - record.dashStart > PREDICT_LIFE) then
+		record.dashStart = now - age
+	end
+
+	local dashAge = now - (record.dashStart or now)
+	if dashAge > PREDICT_LIFE then
+		record.dashStart = nil
 		return true
 	end
 
@@ -2020,40 +2253,65 @@ function AutoBlock.predict(record, via, age)
 	end
 
 	local root = record.root
-	local offset = (myPos - root.Position) * SIDE_FLAT
-	local distance = offset.Magnitude
-	if distance > Settings.predictRange then
+	local offset = (root.Position - myPos) * FLAT3
+	if offset.Magnitude > Settings.predictRange or not answerable(record) then
 		return false
 	end
 
-	local closing = distance > 0.1 and (root.AssemblyLinearVelocity * SIDE_FLAT):Dot(offset.Unit) or 0
+	local mine = selfVelocity()
+	local velocity = AutoBlock.velocityOf(record)
+
+	-- The first frames of a dash are slow, so a dash that has not picked up speed is also taken along every way it
+	-- can start (straight ahead or either side) at a dash's usual speed.
+	local paths = { velocity }
+	if velocity.Magnitude < PREDICT_SLOW then
+		local look = root.CFrame.LookVector * FLAT3
+		local right = root.CFrame.RightVector * FLAT3
+		if look.Magnitude > 0.1 then
+			table.insert(paths, look.Unit * PREDICT_SPEED)
+		end
+
+		if right.Magnitude > 0.1 then
+			table.insert(paths, right.Unit * PREDICT_SPEED)
+			table.insert(paths, -right.Unit * PREDICT_SPEED)
+		end
+	end
+
+	local radius = Settings.blockRange + PREDICT_MARGIN
 	local lead = halfPing() + PREDICT_LEAD
-	local inRange = distance <= Settings.blockRange and closing > -PREDICT_AWAY
-	local coming = closing > 0 and distance - closing * lead <= Settings.predictRange
-	if not (inRange or coming) or not answerable(record) then
+	local eta
+	for _, path in ipairs(paths) do
+		local arrive = reachTime(offset, path - mine, radius, PREDICT_HORIZON + lead, PREDICT_AWAY)
+		if arrive and (not eta or arrive < eta) then
+			eta = arrive
+		end
+	end
+
+	if not eta then
 		return false
 	end
 
-	record.predictAt = now
-	-- The first frames of a dash are slow, so the speed is never taken as lower than a dash's usual one.
-	local travel = math.clamp((distance - Settings.blockRange) / math.max(closing, PREDICT_SPEED), 0, PREDICT_TRAVEL)
-	AutoBlock.hold(travel + Settings.blockHold / 1000, nil)
-	if Settings.timingLog then
+	AutoBlock.hold(eta + Settings.blockHold / 1000, nil)
+
+	if Settings.timingLog and (not record.predictLogAt or now - record.predictLogAt > PREDICT_LOG) then
+		record.predictLogAt = now
 		Log.add(string.format(
-			"%s  autoblock/dash predict %s d%.1f | closing %.0f | dash +%.0fms | block %.0fms",
+			"%s  autoblock/dash predict %s d%.1f | speed %.0f | dash +%.0fms | arrives %.0fms | block %.0fms",
 			os.date("%H:%M:%S"),
 			via,
-			distance,
-			closing,
-			age * 1000,
-			(travel * 1000) + Settings.blockHold
+			offset.Magnitude,
+			velocity.Magnitude,
+			dashAge * 1000,
+			eta * 1000,
+			(eta * 1000) + Settings.blockHold
 		))
 	end
 
 	return true
 end
 
----One frame of dash predict: a dash that the events missed is found from the animations and the markers.
+---One frame of dash predict: every enemy near is measured, a dash that is going is followed, and one the events
+---missed is found from the animations and the markers.
 ---@param now number
 ---@param myPos Vector3?
 function AutoBlock.predictStep(now, myPos)
@@ -2062,8 +2320,14 @@ function AutoBlock.predictStep(now, myPos)
 	end
 
 	for _, record in pairs(Enemies.byModel) do
-		if record.ready and record.alive and record.root.Parent and not (record.predictAt and now - record.predictAt < PREDICT_COOLDOWN) then
-			if (record.root.Position - myPos).Magnitude <= Settings.predictRange + 10 then
+		if record.ready and record.alive and record.root.Parent and (record.root.Position - myPos).Magnitude <= Settings.predictRange + 10 then
+			AutoBlock.measure(record, now)
+
+			if record.dashStart and now - record.dashStart <= PREDICT_LIFE then
+				-- A dash that is going is judged again every frame: it may turn toward us.
+				AutoBlock.predict(record, "tracking", now - record.dashStart)
+			elseif now - (record.predictPollAt or 0) >= PREDICT_POLL then
+				record.predictPollAt = now
 				record.predictSeen = record.predictSeen or setmetatable({}, { __mode = "k" })
 				local found = false
 				for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
@@ -2090,11 +2354,423 @@ function AutoBlock.predictStep(now, myPos)
 	end
 end
 
+---A dash animation began: judged on the event itself, with no wait for the next frame.
+---@param record table
+---@param track AnimationTrack
+function AutoBlock.onDashTrack(record, track)
+	local id = sideAnimationId(track)
+	if id and PREDICT_IDS[id] then
+		AutoBlock.predict(record, "animation", track.TimePosition)
+	end
+end
+
 ---Whether a name is a dash marker.
 ---@param name string
 ---@return boolean
 function AutoBlock.predictMarker(name)
 	return PREDICT_MARKERS[name] == true
+end
+
+-- BDC M1. A move, then a back dash while still turned at us, is a backdash cancel: the M1 goes out the frame it is
+-- seen. It is read from animations, markers and movement together, so a back dash whose animation was cut is still
+-- caught, and each cancel is answered once.
+
+---The markers that are a move of any kind.
+local MOVE_SET = { [M1_MARKER] = true, [CONSEC_MARKER] = true }
+for _, name in ipairs(MOVE_MARKERS) do
+	MOVE_SET[name] = true
+end
+
+---Note that an enemy has just started a move.
+---@param record table
+---@param length number How long the move lasts.
+---@param trusted boolean? A marker is a move for certain; an animation might be a hit reaction.
+local function noteMove(record, length, trusted)
+	local now = os.clock()
+	if not trusted and (record.model:FindFirstChild("Ragdoll") or (record.hurtAt and now - record.hurtAt < 0.3)) then
+		return
+	end
+
+	record.moveAt = now
+	record.moveLength = math.clamp(length, 0.2, 1.5)
+
+	-- A back dash that came first is a cancel now.
+	BdcM1.moveAfter(record)
+end
+
+---A marker appeared on an enemy: a move marker is a move begun.
+---@param record table
+---@param marker Instance
+function BdcM1.onMarker(record, marker)
+	if MOVE_SET[marker.Name] then
+		noteMove(record, BDC_MOVE, true)
+	end
+end
+
+---Whether an enemy's animation is one of the moves.
+---@param record table
+---@param track AnimationTrack
+---@param id string
+---@return boolean
+local function isMoveTrack(record, track, id)
+	return AutoBlock.learned[id] == true
+		or id == tostring(SHOVE_ID)
+		or id == tostring(CONSEC_ID)
+		or listed(UPPERCUT_IDS, id)
+		or looksLikeM1(record, track, id)
+end
+
+---An enemy played an animation: a move is noted, a back dash is checked as a backdash cancel.
+---@param record table
+---@param track AnimationTrack
+function BdcM1.onTrack(record, track)
+	if not Settings.bdcM1 or not record.ready or not record.alive then
+		return
+	end
+
+	local id = trackId(track)
+	if not id then
+		return
+	end
+
+	if id == BACK_ID then
+		if track.IsPlaying then
+			BdcM1.begin(record, "animation", track.TimePosition, track.Length)
+		end
+	elseif isMoveTrack(record, track, id) then
+		noteMove(record, track.Length)
+	end
+end
+
+---The enemy's name is what a player's cancels are remembered by.
+---@param record table
+---@return table?
+function BdcM1.memoryOf(record)
+	return BdcM1.memory.players[record.model.Name]
+end
+
+---Extra lookahead learned for this player, zero until they have been seen.
+---@param record table
+---@return number
+function BdcM1.bonus(record)
+	local memory = Settings.bdcLearn and BdcM1.memoryOf(record)
+	return memory and memory.bonus or 0
+end
+
+---Seconds to look ahead for an M1 sent now: a whole ping, its jitter, a moment for the M1's own startup, and what
+---this player has taught us.
+---@param record table
+---@return number
+function BdcM1.lead(record)
+	local ping = BdcM1.pingAverage or pingSeconds()
+	return math.clamp(ping + BdcM1.pingDeviation + BDC_LEAD + BdcM1.bonus(record), 0, 0.5)
+end
+
+---Whether an enemy looks to be blocking: the M1 would have been eaten, so it says nothing about the timing.
+---@param record table
+---@return boolean
+function BdcM1.blocked(record)
+	local model = record.model
+	if model:GetAttribute("Blocking") or model:FindFirstChild("Blocking") then
+		return true
+	end
+
+	local ok, tracks = pcall(record.source.GetPlayingAnimationTracks, record.source)
+	if ok then
+		for _, track in ipairs(tracks) do
+			if track.IsPlaying and trackId(track) == BLOCK_ID then
+				return true
+			end
+		end
+	end
+
+	return false
+end
+
+---Learn from a cancel M1 once it has had time to land: a miss leads this player further, hits relax it.
+---@param record table
+---@param firedAt number
+function BdcM1.learn(record, firedAt)
+	if not Settings.bdcLearn or not record.model.Parent then
+		return
+	end
+
+	-- Getting hit mid swing interrupts our M1, so that says nothing about the timing.
+	if (BdcM1.ownHurtAt or 0) >= firedAt then
+		return
+	end
+
+	local hit = not record.alive or (record.hurtAt ~= nil and record.hurtAt >= firedAt)
+	if not hit and (BdcM1.blocked(record) or hasChild(record.model, IGNORE_M1)) then
+		return
+	end
+
+	local name = record.model.Name
+	local memory = BdcM1.memory.players[name]
+	if not memory then
+		memory = { bonus = 0, hits = 0, whiffs = 0, clean = 0 }
+		BdcM1.memory.players[name] = memory
+	end
+
+	if hit then
+		memory.hits += 1
+		memory.clean += 1
+		if memory.clean >= 4 then
+			memory.clean = 0
+			memory.bonus = math.max(memory.bonus - BDC_BONUS_RELAX, 0)
+		end
+	else
+		memory.whiffs += 1
+		memory.clean = 0
+		memory.bonus = math.min(memory.bonus + BDC_BONUS_STEP, BDC_BONUS_MAX)
+	end
+
+	if Settings.timingLog then
+		Log.add(string.format(
+			"%s  bdc m1/%s  %s | %d hits, %d misses | leads %.0fms further",
+			os.date("%H:%M:%S"),
+			hit and "hit" or "miss",
+			name,
+			memory.hits,
+			memory.whiffs,
+			memory.bonus * 1000
+		))
+	end
+end
+
+---Forget what has been learned about every player and the back dash speed.
+function BdcM1.forget()
+	table.clear(BdcM1.memory.players)
+	BdcM1.memory.speed = BDC_SPEED
+end
+
+---Try the M1 for a cancel: it goes out when the enemy is in reach as the click lands. False when it did not.
+---@param entry table
+---@param now number
+---@param myPos Vector3
+---@return boolean sent
+local function bdcTry(entry, now, myPos)
+	local record = entry.record
+	if not record.alive or not record.root.Parent or not answerable(record) or not canM1(record) then
+		return false
+	end
+
+	local offset = (record.root.Position - myPos) * FLAT3
+	local distance = offset.Magnitude
+	local away = 0
+	if distance > 0.1 then
+		away = (AutoBlock.velocityOf(record) - selfVelocity()):Dot(offset.Unit)
+	end
+
+	-- Where they will be as the click lands: a back dash carries them away at the speed they were measured at, but only
+	-- for what is left of the dash.
+	local lead = BdcM1.lead(record)
+	local remaining = math.max(entry.length - (now - entry.began), 0)
+	local speed = math.max(away, BdcM1.memory.speed)
+	if distance + speed * math.min(lead, remaining) > Settings.bdcReach then
+		return false
+	end
+
+	if now < M1.nextAt or selfDown() then
+		return false
+	end
+
+	-- Block the script holds would eat the M1, and the M1 that waited for it is this one.
+	if AutoBlock.holding then
+		AutoBlock.target = nil
+		AutoBlock.release(AutoBlock.token)
+	end
+
+	if not sendM1(M1_HOLD) then
+		return false
+	end
+
+	task.delay(BDC_LEARN_AFTER, BdcM1.learn, record, now)
+
+	if Settings.timingLog then
+		Log.add(string.format(
+			"%s  bdc m1/%s  d%.1f | lead %.0fms at %.0f/s | sent +%.0fms into the back dash",
+			os.date("%H:%M:%S"),
+			entry.via,
+			distance,
+			lead * 1000,
+			speed,
+			(now - entry.began) * 1000
+		))
+	end
+
+	return true
+end
+
+---A cancel is confirmed: answer it, now if the enemy is in reach, otherwise for a short while as it comes in.
+---@param record table
+---@param via string
+---@param began number When the back dash started.
+---@param length number? How long the back dash lasts.
+function BdcM1.launch(record, via, began, length)
+	local now = os.clock()
+	if record.bdcAt and now - record.bdcAt < BDC_COOLDOWN then
+		return
+	end
+
+	local myPos = getSelf()
+	if not myPos then
+		return
+	end
+
+	-- Backing away from us, they face us.
+	local look = record.root.CFrame.LookVector * FLAT3
+	local toUs = (myPos - record.root.Position) * FLAT3
+	if look.Magnitude > 0.1 and toUs.Magnitude > 0.1 and look.Unit:Dot(toUs.Unit) < BDC_AIM then
+		return
+	end
+
+	record.bdcAt = now
+	record.bdcPeak = 0
+	record.backAt = nil
+
+	local entry = { record = record, via = via, startedAt = now, began = began, length = length and length > 0.1 and length or BDC_DASH }
+	if not bdcTry(entry, now, myPos) then
+		table.insert(BdcM1.pending, entry)
+	end
+end
+
+---A back dash began. After a move, still going or just ended, it is a cancel. Otherwise it waits: a move right after
+---it is a cancel too.
+---@param record table
+---@param via string
+---@param age number How long the back dash has been going.
+---@param length number? How long the back dash lasts.
+function BdcM1.begin(record, via, age, length)
+	if not Settings.bdcM1 or not record.ready or not record.alive then
+		return
+	end
+
+	local began = os.clock() - age
+	if record.moveAt then
+		local since = began - record.moveAt
+		if since >= -0.1 and since <= (record.moveLength or BDC_MOVE) + BDC_WINDOW then
+			BdcM1.launch(record, via, began, length)
+			return
+		end
+	end
+
+	record.backAt, record.backVia, record.backLength = began, via, length
+end
+
+---A move was noted. A back dash that began just before it makes this a cancel.
+---@param record table
+function BdcM1.moveAfter(record)
+	local began = record.backAt
+	if not began then
+		return
+	end
+
+	record.backAt = nil
+	if not Settings.bdcM1 or not record.ready or not record.alive or os.clock() - began > BDC_WINDOW then
+		return
+	end
+
+	BdcM1.launch(record, (record.backVia or "animation") .. ", move after", began, record.backLength)
+end
+
+---One frame: cancels waiting for the enemy to come in reach are tried again, and a back dash whose animation was cut
+---is found from the way the enemy moves.
+---@param now number
+---@param myPos Vector3?
+function BdcM1.step(now, myPos)
+	if not Settings.bdcM1 or not myPos then
+		if #BdcM1.pending > 0 then
+			table.clear(BdcM1.pending)
+		end
+
+		return
+	end
+
+	-- Ping, smoothed with its jitter, and when we were last hurt.
+	local ping = pingSeconds()
+	BdcM1.pingDeviation = BdcM1.pingDeviation * 0.9 + math.abs(ping - (BdcM1.pingAverage or ping)) * 0.1
+	BdcM1.pingAverage = (BdcM1.pingAverage or ping) * 0.9 + ping * 0.1
+
+	local character = localPlayer.Character
+	local humanoid = character and character:FindFirstChildOfClass("Humanoid")
+	if humanoid then
+		if BdcM1.ownHealth and humanoid.Health < BdcM1.ownHealth then
+			BdcM1.ownHurtAt = now
+		end
+
+		BdcM1.ownHealth = humanoid.Health
+	end
+
+	for index = #BdcM1.pending, 1, -1 do
+		local entry = BdcM1.pending[index]
+		if now - entry.startedAt > math.max(BDC_LIFE, BDC_RETRY) or not entry.record.alive then
+			table.remove(BdcM1.pending, index)
+		elseif bdcTry(entry, now, myPos) then
+			table.remove(BdcM1.pending, index)
+		end
+	end
+
+	for _, record in pairs(Enemies.byModel) do
+		if record.ready and record.alive and record.root.Parent then
+			-- A hit's knockback is speed too: remember when this enemy was last hurt.
+			local health = record.humanoid.Health
+			if record.bdcHealth and health < record.bdcHealth then
+				record.hurtAt = now
+			end
+
+			record.bdcHealth = health
+
+			local offset = (record.root.Position - myPos) * FLAT3
+
+			-- How fast the back dash really was: the peak over the first moments after a cancel, folded in.
+			if record.bdcPeak then
+				if now - record.bdcAt <= BDC_PEAK_WINDOW then
+					AutoBlock.measure(record, now)
+					if not (record.hurtAt and now - record.hurtAt < BDC_PEAK_WINDOW) then
+						record.bdcPeak = math.max(record.bdcPeak, AutoBlock.velocityOf(record).Magnitude)
+					end
+				else
+					local peak = record.bdcPeak
+					record.bdcPeak = nil
+					if peak > 25 and peak < 120 then
+						BdcM1.memory.speed = math.clamp(BdcM1.memory.speed * 0.7 + peak * 0.3, 40, 100)
+					end
+				end
+			end
+
+			if record.moveAt and now - record.moveAt <= (record.moveLength or BDC_MOVE) + BDC_WINDOW + 0.3 and offset.Magnitude <= BDC_NEAR then
+				AutoBlock.measure(record, now)
+				local velocity = AutoBlock.velocityOf(record)
+				local speed = velocity.Magnitude
+
+				if speed < BDC_SLOW then
+					record.bdcSlowAt = now
+					record.bdcBurst = 0
+				elseif speed >= BDC_BURST then
+					record.bdcBurst = (record.bdcBurst or 0) + 1
+
+					-- Two frames of speed from a near standstill, against the way they face and away from us, with no
+					-- hit or M1 of ours to have thrown them.
+					if record.bdcBurst == 2 and record.bdcSlowAt and now - record.bdcSlowAt <= BDC_SLOW_WINDOW then
+						local look = record.root.CFrame.LookVector * FLAT3
+						local against = look.Magnitude > 0.1 and look.Unit:Dot(velocity.Unit) < -0.5
+						local awayFromUs = offset.Magnitude > 0.1 and velocity:Dot(offset.Unit) > 8
+						local thrown = (record.hurtAt and now - record.hurtAt < 0.6) or now - (M1.nextAt - M1_GAP) < 0.5
+						if against and awayFromUs and not thrown then
+							BdcM1.begin(record, "movement", 0.06, nil)
+						end
+					end
+				end
+			end
+		end
+	end
+end
+
+---Let go of everything.
+function BdcM1.reset()
+	table.clear(BdcM1.pending)
+	BdcM1.ownHealth = nil
 end
 
 -- The zone: a disc on the ground around us, as wide as the Zone range, so the range can be seen.
@@ -2858,6 +3534,17 @@ function Gui.build()
 	Gui.slider(side, "Far range", "farRange", 1, studs)
 	Gui.slider(side, "Far delay", "farDelay", 10, milliseconds)
 
+	local bdc = Gui.card(combat, "Backdash Cancel M1", 1)
+	Gui.toggle(bdc, "Backdash Cancel M1", "bdcM1", "keyBdcM1")
+	Gui.slider(bdc, "Reach", "bdcReach", 1, studs)
+	Gui.toggle(bdc, "Learn per player", "bdcLearn")
+	Gui.buttons(bdc, {
+		{ "Forget learned players", function()
+			BdcM1.forget()
+			Gui.notify("Learned players cleared")
+		end },
+	})
+
 	local consec = Gui.card(combat, "Consecutive Block", 2)
 	Gui.toggle(consec, "Consecutive Block", "consecBlock", "keyConsecBlock")
 	Gui.slider(consec, "Block chance", "consecChance", 5, function(value)
@@ -3091,6 +3778,7 @@ local function onInput(input, processed)
 		{ "keyConsecBlock", "consecBlock", "Consecutive Block" },
 		{ "keySideM1", "sideM1", "Side Dash M1" },
 		{ "keyAutoBlock", "autoBlock", "Auto Block" },
+		{ "keyBdcM1", "bdcM1", "Backdash Cancel M1" },
 	}) do
 		if input.KeyCode == keyOf(Settings[spec[1]]) then
 			Gui.set(spec[2], not Settings[spec[2]])
@@ -3157,6 +3845,8 @@ local function initialize()
 		Nixiy.guard("consec", Consec.step, os.clock(), getSelf())
 		Nixiy.guard("side dash", SideDash.step, os.clock(), getSelf())
 		Nixiy.guard("dash predict", AutoBlock.predictStep, os.clock(), getSelf())
+		Nixiy.guard("swing watch", AutoBlock.watchStep, os.clock(), getSelf())
+		Nixiy.guard("bdc m1", BdcM1.step, os.clock(), getSelf())
 	end
 
 	connect(runService.PreSimulation, step)
@@ -3168,6 +3858,7 @@ local function initialize()
 		Shove.reset()
 		Consec.reset()
 		SideDash.reset()
+		BdcM1.reset()
 		AutoBlock.reset()
 	end)
 	Enemies.start()
