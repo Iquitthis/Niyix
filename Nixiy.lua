@@ -21,8 +21,8 @@ local localPlayer = playersService.LocalPlayer
 local VERSION = "0.2.2"
 local FOLDER = "Nixiy"
 local CONFIG_PATH = FOLDER .. "/config.json"
-local WINDOW_WIDTH = 640
-local WINDOW_HEIGHT = 380
+local WINDOW_WIDTH = 700
+local WINDOW_HEIGHT = 420
 local SIDEBAR_WIDTH = 132
 
 -- The game's own protocol: the block key, the M1 gap, how long a click is held and how long block waits after one.
@@ -47,6 +47,11 @@ local SHOVE_SYNC = 1
 local SHOVE_LAND = 0.185
 local SHOVE_LUNGE = 12
 
+-- A shove that has only just started has not picked up speed, so measured speed says nothing yet. For this long it
+-- counts as closing this many studs by the time our M1 is judged (read off the logs: 4 studs in the first 190ms).
+local SHOVE_YOUNG = 0.25
+local SHOVE_STEP = 4
+
 -- Consecutive Block: the animation and the marker of a set of consecutive punches, how much the enemy must face us, how
 -- far past the zone it may go before block is let go of, the longest a block is held, and how far ahead the enemy and
 -- we are looked at (a lunge covers the zone's edge before block, which takes half our ping to arrive, can).
@@ -56,6 +61,7 @@ local CONSEC_AIM = 0
 local CONSEC_LEAVE = 6
 local CONSEC_MAX = 6
 local CONSEC_LEAD = 0.15
+local CONSEC_SCAN = 20
 
 -- Auto Block: the marker of an M1, the animations of the M1 uppercut, the markers of every move that is not an M1
 -- (Saitama's Uppercut is one of them), the animations that are never an M1, how long an uppercut waits to see
@@ -413,6 +419,16 @@ local function sendM1(hold)
 	return true
 end
 
+---The round trip to the server in seconds, or 0 when it cannot be read.
+---@return number
+local function pingSeconds()
+	local ok, ms = pcall(function()
+		return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
+	end)
+
+	return ok and type(ms) == "number" and math.clamp(ms, 0, 400) / 1000 or 0
+end
+
 -- Shove M1 keeps its state here, so the enemy listeners below can reach it.
 local Shove = { list = {}, traces = {} }
 local Consec = { list = {} }
@@ -731,38 +747,45 @@ end
 -- the shove zone (the circle around us, as wide as the Zone range) and facing us, both judged again when the delay is up, and the click goes out through our own block.
 
 ---Whether a shove can be answered now: close enough, aimed our way, and neither of us in a state that makes it
----pointless.
+---pointless. When it cannot, the second value says which of those it is, for the log.
 ---@param record table
 ---@param myPos Vector3
----@return boolean
-local function shoveReady(record, myPos)
+---@param age number How long the shove has been going.
+---@return boolean, string?
+local function shoveReady(record, myPos, age)
 	local toMe = (myPos - record.root.Position) * Vector3.new(1, 0, 1)
 	local reach = toMe.Magnitude
 
 	-- Not inside the zone yet: a shove lunges at us, so it counts if it will be inside by the time our M1 is judged,
-	-- which is the wind-up and the ping away. Waiting until it is inside is what made the answer late.
-	if reach > Settings.shoveRange then
-		local ok, ms = pcall(function()
-			return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValue()
-		end)
-		local ahead = SHOVE_LAND + (ok and type(ms) == "number" and math.clamp(ms, 0, 400) / 1000 or 0)
+	-- which is the wind-up and the ping away. Waiting until it is inside is what made the answer late. A shove that has
+	-- only just begun has no speed to measure, so it is given the step the logs show.
+	if reach > Settings.shoveRange and toMe.Magnitude > 0.01 then
+		local ahead = SHOVE_LAND + pingSeconds()
 		local velocity = record.root.AssemblyLinearVelocity * Vector3.new(1, 0, 1)
 		local travel = math.clamp(velocity:Dot(toMe.Unit) * ahead, 0, SHOVE_LUNGE)
+		if age < SHOVE_YOUNG then
+			travel = math.max(travel, SHOVE_STEP)
+		end
+
 		reach = toMe.Magnitude - travel
 	end
 
 	if reach > Settings.shoveRange then
-		return false
+		return false, "range"
 	end
 
 	if toMe.Magnitude > 0.01 then
 		local look = record.root.CFrame.LookVector * Vector3.new(1, 0, 1)
 		if look.Magnitude > 0.01 and look.Unit:Dot(toMe.Unit) < SHOVE_AIM then
-			return false
+			return false, "aim"
 		end
 	end
 
-	return answerable(record)
+	if not answerable(record) then
+		return false, "state"
+	end
+
+	return true, nil
 end
 
 ---An enemy played an animation. A shove is queued, once, whether or not it is in range yet.
@@ -839,12 +862,13 @@ local function finishTrace(trace, result)
 	end)
 
 	Log.add(string.format(
-		"%s  shove/%s  d%.1f>d%.1f | ready +%.0fms | sent +%.0fms | %s | ping %.0fms",
+		"%s  shove/%s  d%.1f>d%.1f | ready +%.0fms%s | sent +%.0fms | %s | ping %.0fms",
 		os.date("%H:%M:%S"),
 		trace.via,
 		trace.seenDistance,
 		trace.distance,
 		(trace.readyAt - trace.seenAt) * 1000,
+		trace.why and (" (waited on " .. trace.why .. ")") or "",
 		(trace.sentAt - trace.seenAt) * 1000,
 		result,
 		ok and type(ping) == "number" and ping or 0
@@ -947,9 +971,12 @@ function Shove.answer(now, myPos)
 		else
 			-- The delay counts from the moment the shove is seen, so a shove that only comes into range later is answered
 			-- as soon as it does, with nothing added on top.
-			local ready = shoveReady(record, myPos)
+			local age = track and track.IsPlaying and track.TimePosition or now - item.seenAt
+			local ready, why = shoveReady(record, myPos, age)
 			if ready and not item.readyAt then
 				item.readyAt = now
+			elseif not ready and not item.readyAt and not item.why then
+				item.why = why
 			end
 
 			if ready and now >= item.dueAt and canM1(record) then
@@ -971,6 +998,7 @@ function Shove.answer(now, myPos)
 							via = item.via,
 							seenAt = item.seenAt,
 							readyAt = item.readyAt or now,
+							why = item.why,
 							seenDistance = item.seenDistance,
 							sentAt = os.clock(),
 							distance = (record.root.Position - myPos).Magnitude,
@@ -1005,7 +1033,8 @@ local function consecReady(record, myPos)
 	local mine = character and character:FindFirstChild("HumanoidRootPart")
 	local mySpeed = mine and mine.AssemblyLinearVelocity * flat or Vector3.zero
 	local toMe = (myPos - record.root.Position) * flat
-	local ahead = (myPos + mySpeed * CONSEC_LEAD) - (record.root.Position + record.root.AssemblyLinearVelocity * flat * CONSEC_LEAD)
+	local lead = math.clamp(pingSeconds() + 0.05, CONSEC_LEAD, 0.4)
+	local ahead = (myPos + mySpeed * lead) - (record.root.Position + record.root.AssemblyLinearVelocity * flat * lead)
 	if math.min(toMe.Magnitude, (ahead * flat).Magnitude) > Settings.consecRange then
 		return false
 	end
@@ -1240,7 +1269,7 @@ function Consec.step(now, myPos)
 		return
 	end
 
-	local reach = Settings.consecRange + 6
+	local reach = Settings.consecRange + CONSEC_SCAN
 	for _, record in pairs(Enemies.byModel) do
 		if record.ready and record.alive and record.root.Parent and ((record.root.Position - myPos) * Vector3.new(1, 0, 1)).Magnitude <= reach then
 			for _, track in ipairs(record.source:GetPlayingAnimationTracks()) do
@@ -1958,6 +1987,7 @@ local PREDICT_COOLDOWN = 0.6
 local PREDICT_LEAD = 0.05
 local PREDICT_AWAY = 8
 local PREDICT_TRAVEL = 0.4
+local PREDICT_SPEED = 90
 
 ---Half the ping in seconds, or 0 when it cannot be read.
 ---@return number
@@ -2005,7 +2035,8 @@ function AutoBlock.predict(record, via, age)
 	end
 
 	record.predictAt = now
-	local travel = closing > 5 and math.clamp((distance - Settings.blockRange) / closing, 0, PREDICT_TRAVEL) or 0
+	-- The first frames of a dash are slow, so the speed is never taken as lower than a dash's usual one.
+	local travel = math.clamp((distance - Settings.blockRange) / math.max(closing, PREDICT_SPEED), 0, PREDICT_TRAVEL)
 	AutoBlock.hold(travel + Settings.blockHold / 1000, nil)
 	if Settings.timingLog then
 		Log.add(string.format(
@@ -2296,22 +2327,22 @@ function Gui.card(page, title, column)
 		Size = UDim2.new(1, 0, 0, 0),
 		AutomaticSize = Enum.AutomaticSize.Y,
 		BackgroundColor3 = COLORS.card,
-		BackgroundTransparency = 0.86,
+		BackgroundTransparency = 0.8,
 		BorderSizePixel = 0,
 		LayoutOrder = Gui.nextOrder(parent),
 	}, parent)
-	corner(body, 8)
+	corner(body, 10)
 	create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder }, body)
-	create("UIPadding", { PaddingBottom = UDim.new(0, 6) }, body)
+	create("UIPadding", { PaddingBottom = UDim.new(0, 10) }, body)
 
-	local header = create("Frame", { Size = UDim2.new(1, 0, 0, 28), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	local header = create("Frame", { Size = UDim2.new(1, 0, 0, 38), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
 	label(header, {
-		Position = UDim2.fromOffset(10, 0),
-		Size = UDim2.new(1, -20, 1, 0),
+		Position = UDim2.fromOffset(14, 4),
+		Size = UDim2.new(1, -28, 1, -4),
 		Text = title,
 		TextColor3 = COLORS.ink,
 		Font = Enum.Font.GothamBold,
-		TextSize = 12,
+		TextSize = 13,
 	})
 
 	return body
@@ -2326,8 +2357,8 @@ Gui.capture = nil
 local function keyPill(row, key)
 	local button = create("TextButton", {
 		AnchorPoint = Vector2.new(1, 0.5),
-		Position = UDim2.new(1, -10, 0.5, 0),
-		Size = UDim2.fromOffset(62, 18),
+		Position = UDim2.new(1, -14, 0.5, 0),
+		Size = UDim2.fromOffset(60, 22),
 		BackgroundColor3 = COLORS.field,
 		BackgroundTransparency = 0.3,
 		BorderSizePixel = 0,
@@ -2337,7 +2368,7 @@ local function keyPill(row, key)
 		AutoButtonColor = false,
 		Text = "",
 	}, row)
-	corner(button, 3)
+	corner(button, 5)
 	stroke(button, 0.85)
 
 	local function refresh()
@@ -2376,10 +2407,10 @@ end
 ---@param key string
 ---@param keyKey string?
 function Gui.toggle(body, title, key, keyKey)
-	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
 	local box = create("Frame", {
 		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 10, 0.5, 0),
+		Position = UDim2.new(0, 14, 0.5, 0),
 		Size = UDim2.fromOffset(13, 13),
 		BackgroundColor3 = COLORS.field,
 		BackgroundTransparency = 0.2,
@@ -2405,8 +2436,8 @@ function Gui.toggle(body, title, key, keyKey)
 		}, box)
 	end
 
-	label(row, { Position = UDim2.fromOffset(32, 0), Size = UDim2.new(1, keyKey and -108 or -42, 1, 0), Text = title, TextTruncate = Enum.TextTruncate.AtEnd })
-	local hit = create("TextButton", { Size = UDim2.new(1, keyKey and -80 or 0, 1, 0), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, row)
+	label(row, { Position = UDim2.fromOffset(38, 0), Size = UDim2.new(1, keyKey and -114 or -52, 1, 0), Text = title, TextTruncate = Enum.TextTruncate.AtEnd })
+	local hit = create("TextButton", { Size = UDim2.new(1, keyKey and -84 or 0, 1, 0), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, row)
 
 	local function refresh()
 		local on = Settings[key] == true
@@ -2438,10 +2469,10 @@ end
 ---@param write function
 ---@return function
 function Gui.check(body, title, detail, read, write)
-	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 26), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 32), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
 	local box = create("Frame", {
 		AnchorPoint = Vector2.new(0, 0.5),
-		Position = UDim2.new(0, 10, 0.5, 0),
+		Position = UDim2.new(0, 14, 0.5, 0),
 		Size = UDim2.fromOffset(13, 13),
 		BackgroundColor3 = COLORS.field,
 		BackgroundTransparency = 0.2,
@@ -2467,11 +2498,11 @@ function Gui.check(body, title, detail, read, write)
 		}, box)
 	end
 
-	label(row, { Position = UDim2.fromOffset(32, 0), Size = UDim2.new(0.55, -32, 1, 0), Text = title, TextTruncate = Enum.TextTruncate.AtEnd })
+	label(row, { Position = UDim2.fromOffset(38, 0), Size = UDim2.new(0.55, -38, 1, 0), Text = title, TextTruncate = Enum.TextTruncate.AtEnd })
 	if detail then
 		label(row, {
 			Position = UDim2.new(0.55, 0, 0, 0),
-			Size = UDim2.new(0.45, -10, 1, 0),
+			Size = UDim2.new(0.45, -14, 1, 0),
 			Text = detail,
 			TextColor3 = COLORS.dim,
 			TextSize = 10,
@@ -2504,18 +2535,18 @@ end
 ---@param format function Takes the value, gives the text on the right.
 function Gui.slider(body, title, key, step, format)
 	local minimum, maximum = RANGES[key][1], RANGES[key][2]
-	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
-	label(row, { Position = UDim2.fromOffset(10, 3), Size = UDim2.new(1, -90, 0, 14), Text = title, TextColor3 = COLORS.dim, TextSize = 11 })
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 46), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	label(row, { Position = UDim2.fromOffset(14, 4), Size = UDim2.new(1, -94, 0, 16), Text = title, TextColor3 = COLORS.dim, TextSize = 12 })
 	local value = label(row, {
 		AnchorPoint = Vector2.new(1, 0),
-		Position = UDim2.new(1, -10, 0, 3),
-		Size = UDim2.fromOffset(70, 14),
+		Position = UDim2.new(1, -14, 0, 4),
+		Size = UDim2.fromOffset(70, 16),
 		TextXAlignment = Enum.TextXAlignment.Right,
-		TextColor3 = COLORS.dim,
-		TextSize = 11,
+		TextColor3 = COLORS.ink,
+		TextSize = 12,
 	})
 
-	local hit = create("TextButton", { Position = UDim2.fromOffset(10, 18), Size = UDim2.new(1, -20, 0, 14), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, row)
+	local hit = create("TextButton", { Position = UDim2.fromOffset(14, 24), Size = UDim2.new(1, -28, 0, 16), BackgroundTransparency = 1, Text = "", AutoButtonColor = false }, row)
 	local track = create("Frame", {
 		AnchorPoint = Vector2.new(0, 0.5),
 		Position = UDim2.fromScale(0, 0.5),
@@ -2560,8 +2591,8 @@ end
 ---@param body Frame
 ---@param specs table
 function Gui.buttons(body, specs)
-	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
-	create("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 3), PaddingBottom = UDim.new(0, 3) }, row)
+	local row = create("Frame", { Size = UDim2.new(1, 0, 0, 40), BackgroundTransparency = 1, LayoutOrder = Gui.nextOrder(body) }, body)
+	create("UIPadding", { PaddingLeft = UDim.new(0, 14), PaddingRight = UDim.new(0, 14), PaddingTop = UDim.new(0, 6), PaddingBottom = UDim.new(0, 4) }, row)
 	create("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, row)
 
 	for index, spec in ipairs(specs) do
@@ -2577,7 +2608,7 @@ function Gui.buttons(body, specs)
 			AutoButtonColor = false,
 			LayoutOrder = index,
 		}, row)
-		corner(button, 3)
+		corner(button, 6)
 		stroke(button, 0.85)
 		connect(button.MouseButton1Click, spec[2])
 	end
@@ -2615,17 +2646,17 @@ function Gui.addTab(name)
 		Visible = false,
 		ZIndex = 3,
 	}, Gui.window)
-	create("UIPadding", { PaddingLeft = UDim.new(0, 8), PaddingRight = UDim.new(0, 10), PaddingTop = UDim.new(0, 12), PaddingBottom = UDim.new(0, 8) }, scroller)
+	create("UIPadding", { PaddingLeft = UDim.new(0, 12), PaddingRight = UDim.new(0, 14), PaddingTop = UDim.new(0, 14), PaddingBottom = UDim.new(0, 12) }, scroller)
 
 	local columns = {}
 	for index = 1, 2 do
 		local column = create("Frame", {
-			Position = UDim2.new((index - 1) * 0.5, index == 2 and 4 or 0, 0, 0),
-			Size = UDim2.new(0.5, -4, 0, 0),
+			Position = UDim2.new((index - 1) * 0.5, index == 2 and 6 or 0, 0, 0),
+			Size = UDim2.new(0.5, -6, 0, 0),
 			AutomaticSize = Enum.AutomaticSize.Y,
 			BackgroundTransparency = 1,
 		}, scroller)
-		create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 8) }, column)
+		create("UIListLayout", { SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 12) }, column)
 		columns[index] = column
 	end
 
